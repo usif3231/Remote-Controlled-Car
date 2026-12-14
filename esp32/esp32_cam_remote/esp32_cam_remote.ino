@@ -93,21 +93,32 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
   <title>CSEN 605 FPV Remote Car</title>
   <style>
     * { box-sizing: border-box; }
-    body {
+    html, body {
+      height: 100%;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
       font-family: Arial, sans-serif;
       background: #0f172a;
       color: #f8fafc;
       text-align: center;
-      margin: 0;
-      padding: 12px;
       touch-action: manipulation;
     }
-    h2 { margin: 4px 0 8px; font-size: 20px; }
+    body {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 10px 10px;
+    }
+    h2 { margin: 0; font-size: 17px; }
     .cam-wrap {
       width: 100%;
-      max-width: 420px;
-      aspect-ratio: 4 / 3;
-      margin: 0 auto 10px;
+      max-width: 380px;
+      flex: 1 1 auto;
+      min-height: 140px;
+      max-height: 42vh;
+      margin: 6px 0;
       background: #020617;
       border: 2px solid #334155;
       border-radius: 12px;
@@ -117,17 +128,17 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       justify-content: center;
     }
     #stream { width: 100%; height: 100%; object-fit: cover; display: block; }
-    #status { color: #38bdf8; font-weight: bold; margin: 6px 0 12px; font-size: 16px; }
+    #status { color: #38bdf8; font-weight: bold; margin: 2px 0 6px; font-size: 15px; }
     .grid {
       display: grid;
-      grid-template-columns: repeat(3, 96px);
-      gap: 10px;
+      grid-template-columns: repeat(3, 92px);
+      gap: 8px;
       justify-content: center;
-      margin: 0 auto 12px;
+      margin: 0 auto 8px;
     }
     button {
-      height: 68px;
-      font-size: 18px;
+      height: 58px;
+      font-size: 17px;
       font-weight: bold;
       border: none;
       border-radius: 14px;
@@ -143,26 +154,25 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
     .stop:active { background: #991b1b; }
     .row {
       display: flex;
-      gap: 10px;
+      gap: 8px;
       justify-content: center;
-      max-width: 308px;
-      margin: 0 auto;
+      width: 292px;
     }
     .police {
       flex: 2;
-      height: 54px;
-      font-size: 15px;
+      height: 48px;
+      font-size: 14px;
       background: linear-gradient(90deg, #dc2626, #2563eb);
     }
     .flash {
       flex: 1;
-      height: 54px;
-      font-size: 15px;
+      height: 48px;
+      font-size: 14px;
       background: #eab308;
       color: #0f172a;
     }
     .empty { visibility: hidden; }
-    .hint { color: #94a3b8; font-size: 12px; margin-top: 10px; }
+    .hint { color: #94a3b8; font-size: 11px; margin-top: 4px; }
   </style>
 </head>
 <body>
