@@ -7,29 +7,11 @@
  *   IO13 -> GPIO_15 (JP1 Pin 18 / PIN_AB13) : Command bit 1
  *   IO14 -> GPIO_16 (JP1 Pin 19 / PIN_AB12) : Command bit 2 (MSB)
  *   GND  -> Common GND rail (joined with FPGA Pin 12 & L298N GND)
- *   5V   -> DE10-Lite JP1 Pin 11 (5V from USB power bank) -- RECOMMENDED for live video!
- *           (Avoids motor-induced brownouts on L298N 5V)
+ *   5V   -> DE10-Lite JP1 Pin 11 (5V from USB power bank) -- RECOMMENDED!
  *
- * Architecture:
- *   - Runs a standalone Wi-Fi Access Point: SSID "DSD_Remote_Car", Pass "12345678"
- *   - HTTP Server 1 (Port 80): Touch/Keyboard D-pad + /cmd, /police, /flash (0 ms lag)
- *   - HTTP Server 2 (Port 81): Dedicated MJPEG /stream (QVGA live video, never blocks driving!)
- *
- * 3-Bit Command Table (matches FPGA command_decoder.vhd):
- *   000 (0) : STOP (safe boot default, IO12 = LOW)
- *   001 (1) : FORWARD
- *   010 (2) : BACKWARD
- *   011 (3) : LEFT
- *   100 (4) : RIGHT
- *   101 (5) : TOGGLE POLICE MODE (150 ms pulse, then returns to 000)
- *
- * How to Flash & Use:
- *   1. In Arduino IDE, select Board: "AI Thinker ESP32-CAM" (PSRAM Enabled).
- *   2. Flash over the included micro-USB board (ESP32-CAM-MB).
- *   3. Unplug from ESP32-CAM-MB, connect IO12/13/14 + 5V + GND to the car.
- *   4. On DE10-Lite: flip SW[9] UP (System ON) and SW[7] UP (ESP32 Remote Mode).
- *   5. Connect phone/laptop to Wi-Fi "DSD_Remote_Car" (pass: 12345678).
- *   6. Open http://192.168.4.1 in your browser.
+ * Single Website URL: http://192.168.4.1 (Wi-Fi: "DSD_Remote_Car" / "12345678")
+ *   - Port 80: Responsive FPV Cockpit UI + /cmd, /police, /flash
+ *   - Port 81: Dedicated background MJPEG /stream (VGA 640x480 w/ PSRAM)
  */
 
 #include <Arduino.h>
@@ -83,164 +65,606 @@ static void sendCode(uint8_t code) {
     GPIO.out_w1ts = setMask;
 }
 
-// ---------------- Mobile & Laptop FPV Controller Web UI ----------------
+// ---------------- Tactical FPV Cockpit Web UI (100% Offline, Accessible, Zero-Scroll) ----------------
 static const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>CSEN 605 FPV Remote Car</title>
   <style>
+    :root {
+      --bg: #080c14;
+      --surface: #111827;
+      --surface-2: #1e293b;
+      --surface-active: #2563eb;
+      --border: #2b384e;
+      --text: #f8fafc;
+      --text-muted: #94a3b8;
+      --accent: #38bdf8;
+      --primary: #2563eb;
+      --primary-hover: #3b82f6;
+      --danger: #dc2626;
+      --danger-hover: #ef4444;
+      --warning: #f59e0b;
+      --success: #22c55e;
+      --police-red: #ef4444;
+      --police-blue: #3b82f6;
+      --hud-bg: rgba(8, 12, 20, 0.72);
+      --radius-lg: 16px;
+      --radius-md: 14px;
+      --space-sm: 10px;
+      --space-md: 14px;
+      --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
     * { box-sizing: border-box; }
+
     html, body {
       height: 100%;
       margin: 0;
       padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 16px;
+      line-height: 1.4;
       overflow: hidden;
-      font-family: Arial, sans-serif;
-      background: #0f172a;
-      color: #f8fafc;
-      text-align: center;
-      touch-action: manipulation;
+      -webkit-tap-highlight-color: transparent;
     }
-    body {
+
+    .app {
+      height: 100dvh;
+      width: 100%;
+      max-width: 1120px;
+      margin: 0 auto;
+      padding:
+        max(10px, env(safe-area-inset-top))
+        max(10px, env(safe-area-inset-right))
+        max(12px, env(safe-area-inset-bottom))
+        max(10px, env(safe-area-inset-left));
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-sm);
+    }
+
+    /* Large Live Camera Viewport with Floating Glass HUD */
+    .viewport {
+      position: relative;
+      flex: 1 1 auto;
+      min-height: 220px;
+      width: 100%;
+      background: #020617;
+      border: 1.5px solid var(--border);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      transition: border-color 180ms ease, box-shadow 180ms ease;
+    }
+
+    .viewport.police-on {
+      animation: policeBorder 500ms steps(2, start) infinite;
+    }
+
+    @keyframes policeBorder {
+      0%   { border-color: var(--police-red);  box-shadow: 0 0 22px rgba(239, 68, 68, 0.45); }
+      50%  { border-color: var(--police-blue); box-shadow: 0 0 22px rgba(59, 130, 246, 0.45); }
+      100% { border-color: var(--police-red);  box-shadow: 0 0 22px rgba(239, 68, 68, 0.45); }
+    }
+
+    #stream {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+
+    .cam-fallback {
+      position: absolute;
+      inset: 0;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      color: var(--text-muted);
+      background: radial-gradient(circle at center, #111827 0%, #020617 100%);
+      padding: 16px;
+      text-align: center;
+    }
+
+    .cam-fallback.visible { display: flex; }
+
+    .retry-btn {
+      min-height: 44px;
+      padding: 0 18px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    /* HUD Overlays inside Camera so video keeps maximum vertical space */
+    .hud-top {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      right: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      pointer-events: none;
+    }
+
+    .hud-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      pointer-events: auto;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-height: 34px;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: var(--hud-bg);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: var(--text);
+      white-space: nowrap;
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--success);
+      box-shadow: 0 0 8px var(--success);
+      animation: livePulse 1.8s ease-in-out infinite;
+    }
+
+    .dot.offline {
+      background: var(--danger);
+      box-shadow: none;
+      animation: none;
+    }
+
+    @keyframes livePulse {
+      0%, 100% { opacity: 1; }
+      50%      { opacity: 0.45; }
+    }
+
+    .cmd-pill {
+      font-family: var(--font-mono);
+      color: var(--accent);
+    }
+
+    .icon-btn {
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: var(--hud-bg);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      color: var(--text);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 120ms ease, transform 90ms ease;
+    }
+
+    .icon-btn:active { transform: scale(0.94); }
+
+    /* Control Deck */
+    .deck {
+      flex: 0 0 auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 12px;
       display: flex;
       flex-direction: column;
       align-items: center;
-      justify-content: space-between;
-      padding: 8px 10px 10px;
+      gap: 10px;
     }
-    h2 { margin: 0; font-size: 17px; }
-    .cam-wrap {
+
+    .dpad {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(76px, 102px));
+      grid-template-rows: repeat(3, 56px);
+      gap: 10px;
+      justify-content: center;
       width: 100%;
-      max-width: 380px;
-      flex: 1 1 auto;
-      min-height: 140px;
-      max-height: 42vh;
-      margin: 6px 0;
-      background: #020617;
-      border: 2px solid #334155;
-      border-radius: 12px;
-      overflow: hidden;
-      display: flex;
+    }
+
+    .ctrl-btn {
+      min-width: 56px;
+      min-height: 56px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      display: inline-flex;
+      flex-direction: column;
       align-items: center;
       justify-content: center;
-    }
-    #stream { width: 100%; height: 100%; object-fit: cover; display: block; }
-    #status { color: #38bdf8; font-weight: bold; margin: 2px 0 6px; font-size: 15px; }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(3, 92px);
-      gap: 8px;
-      justify-content: center;
-      margin: 0 auto 8px;
-    }
-    button {
-      height: 58px;
-      font-size: 17px;
-      font-weight: bold;
-      border: none;
-      border-radius: 14px;
-      background: #2563eb;
-      color: #fff;
+      gap: 2px;
+      cursor: pointer;
       user-select: none;
       -webkit-user-select: none;
       touch-action: none;
-      cursor: pointer;
+      transition: background 100ms ease, border-color 100ms ease, transform 80ms ease, box-shadow 120ms ease;
     }
-    button:active { background: #1d4ed8; transform: scale(0.96); }
-    .stop { background: #dc2626; }
-    .stop:active { background: #991b1b; }
-    .row {
-      display: flex;
-      gap: 8px;
+
+    .ctrl-btn svg {
+      width: 22px;
+      height: 22px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 2.4;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      pointer-events: none;
+    }
+
+    .ctrl-btn .lbl {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-muted);
+      pointer-events: none;
+    }
+
+    .ctrl-btn:hover { background: #26354d; }
+
+    .ctrl-btn:active,
+    .ctrl-btn.is-pressed {
+      background: var(--primary);
+      border-color: var(--accent);
+      transform: scale(0.95);
+      box-shadow: 0 0 16px rgba(56, 189, 248, 0.35);
+    }
+
+    .ctrl-btn:active .lbl,
+    .ctrl-btn.is-pressed .lbl { color: var(--text); }
+
+    .btn-stop {
+      background: var(--danger);
+      border-color: #f87171;
+      color: var(--text);
+    }
+
+    .btn-stop .lbl { color: #fee2e2; }
+    .btn-stop:hover { background: var(--danger-hover); }
+    .btn-stop:active,
+    .btn-stop.is-pressed {
+      background: #991b1b;
+      border-color: #fca5a5;
+      box-shadow: 0 0 16px rgba(239, 68, 68, 0.5);
+    }
+
+    .empty { visibility: hidden; pointer-events: none; }
+
+    /* Mode Action Row */
+    .actions {
+      display: grid;
+      grid-template-columns: 2fr 1fr;
+      gap: 10px;
+      width: 100%;
+      max-width: 326px;
+    }
+
+    .action-btn {
+      min-height: 48px;
+      padding: 0 14px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      display: inline-flex;
+      align-items: center;
       justify-content: center;
-      width: 292px;
+      gap: 8px;
+      cursor: pointer;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: manipulation;
+      transition: background 150ms ease, border-color 150ms ease, transform 90ms ease, box-shadow 150ms ease;
     }
-    .police {
-      flex: 2;
-      height: 48px;
-      font-size: 14px;
-      background: linear-gradient(90deg, #dc2626, #2563eb);
+
+    .action-btn svg {
+      width: 18px;
+      height: 18px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 2.2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      flex-shrink: 0;
     }
-    .flash {
-      flex: 1;
-      height: 48px;
-      font-size: 14px;
-      background: #eab308;
-      color: #0f172a;
+
+    .action-btn:active { transform: scale(0.96); }
+
+    .btn-police {
+      background: linear-gradient(90deg, rgba(220, 38, 38, 0.25), rgba(37, 99, 235, 0.25));
+      border-color: #475569;
     }
-    .empty { visibility: hidden; }
-    .hint { color: #94a3b8; font-size: 11px; margin-top: 4px; }
+
+    .btn-police.is-active {
+      background: linear-gradient(90deg, var(--danger), var(--primary));
+      border-color: var(--text);
+      box-shadow: 0 0 18px rgba(59, 130, 246, 0.45);
+    }
+
+    .btn-light.is-active {
+      background: var(--warning);
+      border-color: #fde68a;
+      color: #080c14;
+      box-shadow: 0 0 16px rgba(245, 158, 11, 0.45);
+    }
+
+    .hint {
+      display: none;
+      font-size: 12px;
+      color: var(--text-muted);
+      text-align: center;
+    }
+
+    button:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    /* Landscape Phone & Desktop Split-Cockpit: Huge Camera on Left, Controls on Right */
+    @media (min-width: 720px), (orientation: landscape) and (max-height: 540px) {
+      .app {
+        flex-direction: row;
+        align-items: stretch;
+        gap: var(--space-md);
+      }
+      .viewport {
+        flex: 1 1 65%;
+        height: 100%;
+      }
+      .deck {
+        flex: 0 0 320px;
+        justify-content: center;
+        padding: 16px;
+      }
+      .dpad {
+        grid-template-columns: repeat(3, 86px);
+        grid-template-rows: repeat(3, 64px);
+      }
+    }
+
+    @media (min-width: 900px) {
+      .hint { display: block; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
   </style>
 </head>
 <body>
-  <h2>CSEN 605 FPGA FPV Car</h2>
-  <div class="cam-wrap">
-    <img id="stream" alt="Live Camera Feed">
-  </div>
-  <div id="status">Command: STOP (000)</div>
+  <main class="app">
+    <section class="viewport" id="viewport" aria-label="Live vehicle camera feed">
+      <img id="stream" alt="Live camera feed from remote vehicle">
 
-  <div class="grid">
-    <div class="empty"></div>
-    <button onpointerdown="cmd(1,'FORWARD (001)')" onpointerup="stopCar()" onpointerleave="stopCar()" onpointercancel="stopCar()">FWD</button>
-    <div class="empty"></div>
-    <button onpointerdown="cmd(3,'LEFT (011)')" onpointerup="stopCar()" onpointerleave="stopCar()" onpointercancel="stopCar()">LEFT</button>
-    <button class="stop" onclick="stopCar()">STOP</button>
-    <button onpointerdown="cmd(4,'RIGHT (100)')" onpointerup="stopCar()" onpointerleave="stopCar()" onpointercancel="stopCar()">RIGHT</button>
-    <div class="empty"></div>
-    <button onpointerdown="cmd(2,'BACK (010)')" onpointerup="stopCar()" onpointerleave="stopCar()" onpointercancel="stopCar()">BACK</button>
-    <div class="empty"></div>
-  </div>
+      <div class="cam-fallback" id="camFallback">
+        <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
+          <circle cx="12" cy="13" r="4"/>
+        </svg>
+        <div>Camera stream reconnecting...</div>
+        <button type="button" class="retry-btn" onclick="connectStream()">Reconnect Video</button>
+      </div>
 
-  <div class="row">
-    <button class="police" onclick="togglePolice()">POLICE MODE</button>
-    <button class="flash" onclick="toggleFlash()">LIGHT</button>
-  </div>
-  <div class="hint">Keys: W/A/S/D or Arrows | P = Police | L = Light | Space = Stop</div>
+      <div class="hud-top">
+        <div class="hud-group">
+          <span class="pill" id="liveBadge">
+            <span class="dot" id="liveDot" aria-hidden="true"></span>
+            <span id="liveText">LIVE</span>
+          </span>
+          <span class="pill cmd-pill" id="status" role="status" aria-live="polite">STOP</span>
+        </div>
+        <div class="hud-group">
+          <button type="button" class="icon-btn" id="btnFs" onclick="toggleFullscreen()" aria-label="Toggle fullscreen camera">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/>
+              <line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <section class="deck" aria-label="Vehicle drive controls">
+      <div class="dpad">
+        <div class="empty"></div>
+        <button type="button" class="ctrl-btn" id="btn1" aria-label="Move forward"
+          onpointerdown="drive(1,'FORWARD')" onpointerup="stopCar()" onpointerleave="stopCar()" onpointercancel="stopCar()">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>
+          <span class="lbl">FWD</span>
+        </button>
+        <div class="empty"></div>
+
+        <button type="button" class="ctrl-btn" id="btn3" aria-label="Turn left"
+          onpointerdown="drive(3,'LEFT')" onpointerup="stopCar()" onpointerleave="stopCar()" onpointercancel="stopCar()">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+          <span class="lbl">LEFT</span>
+        </button>
+
+        <button type="button" class="ctrl-btn btn-stop" id="btn0" aria-label="Stop vehicle" onclick="stopCar()">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+          <span class="lbl">STOP</span>
+        </button>
+
+        <button type="button" class="ctrl-btn" id="btn4" aria-label="Turn right"
+          onpointerdown="drive(4,'RIGHT')" onpointerup="stopCar()" onpointerleave="stopCar()" onpointercancel="stopCar()">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+          <span class="lbl">RIGHT</span>
+        </button>
+
+        <div class="empty"></div>
+        <button type="button" class="ctrl-btn" id="btn2" aria-label="Move backward"
+          onpointerdown="drive(2,'BACKWARD')" onpointerup="stopCar()" onpointerleave="stopCar()" onpointercancel="stopCar()">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+          <span class="lbl">BACK</span>
+        </button>
+        <div class="empty"></div>
+      </div>
+
+      <div class="actions">
+        <button type="button" class="action-btn btn-police" id="btnPolice" aria-pressed="false" onclick="togglePolice()">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 2v3"/><path d="M4.93 4.93l2.12 2.12"/><path d="M19.07 4.93l-2.12 2.12"/>
+            <path d="M7 18a5 5 0 0 1 10 0v2H7v-2z"/><line x1="4" y1="20" x2="20" y2="20"/>
+          </svg>
+          <span>POLICE</span>
+        </button>
+        <button type="button" class="action-btn btn-light" id="btnLight" aria-pressed="false" onclick="toggleFlash()">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/>
+            <line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/>
+            <line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/>
+          </svg>
+          <span>LIGHT</span>
+        </button>
+      </div>
+
+      <div class="hint">Keys: W/A/S/D or Arrows &middot; Space = Stop &middot; P = Police &middot; L = Light</div>
+    </section>
+  </main>
 
   <script>
-    // Connect live MJPEG stream on dedicated Port 81 so video never blocks driving commands
-    document.getElementById('stream').src = 'http://' + window.location.hostname + ':81/stream';
+    const streamImg   = document.getElementById('stream');
+    const camFallback = document.getElementById('camFallback');
+    const liveDot     = document.getElementById('liveDot');
+    const liveText    = document.getElementById('liveText');
+    const statusEl    = document.getElementById('status');
+    const viewportEl  = document.getElementById('viewport');
+    const btnPolice   = document.getElementById('btnPolice');
+    const btnLight    = document.getElementById('btnLight');
 
-    let lastCode = -1;
-    function cmd(code, label) {
+    let lastCode  = 0;
+    let policeOn  = false;
+    let lightOn   = false;
+
+    function connectStream() {
+      camFallback.classList.remove('visible');
+      liveDot.classList.remove('offline');
+      liveText.textContent = 'LIVE';
+      streamImg.src = 'http://' + window.location.hostname + ':81/stream?t=' + Date.now();
+    }
+
+    streamImg.addEventListener('error', () => {
+      camFallback.classList.add('visible');
+      liveDot.classList.add('offline');
+      liveText.textContent = 'OFFLINE';
+    });
+
+    streamImg.addEventListener('load', () => {
+      camFallback.classList.remove('visible');
+      liveDot.classList.remove('offline');
+      liveText.textContent = 'LIVE';
+    });
+
+    function setPressed(code) {
+      for (let i = 0; i <= 4; i++) {
+        const b = document.getElementById('btn' + i);
+        if (b) b.classList.toggle('is-pressed', i === code && code !== 0);
+      }
+    }
+
+    function drive(code, label) {
       if (code === lastCode) return;
       lastCode = code;
-      document.getElementById('status').innerText = 'Command: ' + label;
+      statusEl.textContent = label;
+      setPressed(code);
       fetch('/cmd?c=' + code).catch(() => {});
     }
+
     function stopCar() {
-      cmd(0, 'STOP (000)');
+      lastCode = 0;
+      statusEl.textContent = 'STOP';
+      setPressed(0);
+      fetch('/cmd?c=0').catch(() => {});
     }
+
     function togglePolice() {
+      policeOn = !policeOn;
+      btnPolice.classList.toggle('is-active', policeOn);
+      btnPolice.setAttribute('aria-pressed', String(policeOn));
+      viewportEl.classList.toggle('police-on', policeOn);
       lastCode = -1;
-      document.getElementById('status').innerText = 'Police Mode Toggled';
+      statusEl.textContent = policeOn ? 'POLICE ON' : 'STOP';
       fetch('/police').catch(() => {});
     }
+
     function toggleFlash() {
+      lightOn = !lightOn;
+      btnLight.classList.toggle('is-active', lightOn);
+      btnLight.setAttribute('aria-pressed', String(lightOn));
       fetch('/flash').catch(() => {});
     }
 
-    // Laptop keyboard driving support
+    function toggleFullscreen() {
+      if (!document.fullscreenElement) {
+        viewportEl.requestFullscreen && viewportEl.requestFullscreen().catch(() => {});
+      } else {
+        document.exitFullscreen && document.exitFullscreen().catch(() => {});
+      }
+    }
+
     const keyMap = {
-      'ArrowUp': [1, 'FORWARD (001)'], 'w': [1, 'FORWARD (001)'], 'W': [1, 'FORWARD (001)'],
-      'ArrowDown': [2, 'BACK (010)'],  's': [2, 'BACK (010)'],    'S': [2, 'BACK (010)'],
-      'ArrowLeft': [3, 'LEFT (011)'],  'a': [3, 'LEFT (011)'],    'A': [3, 'LEFT (011)'],
-      'ArrowRight': [4, 'RIGHT (100)'], 'd': [4, 'RIGHT (100)'],   'D': [4, 'RIGHT (100)']
+      'ArrowUp': [1, 'FORWARD'], 'w': [1, 'FORWARD'], 'W': [1, 'FORWARD'],
+      'ArrowDown': [2, 'BACKWARD'], 's': [2, 'BACKWARD'], 'S': [2, 'BACKWARD'],
+      'ArrowLeft': [3, 'LEFT'], 'a': [3, 'LEFT'], 'A': [3, 'LEFT'],
+      'ArrowRight': [4, 'RIGHT'], 'd': [4, 'RIGHT'], 'D': [4, 'RIGHT']
     };
+
     window.addEventListener('keydown', (e) => {
       if (e.repeat) return;
-      if (keyMap[e.key]) { e.preventDefault(); cmd(keyMap[e.key][0], keyMap[e.key][1]); }
+      if (keyMap[e.key]) { e.preventDefault(); drive(keyMap[e.key][0], keyMap[e.key][1]); }
       else if (e.key === ' ') { e.preventDefault(); stopCar(); }
       else if (e.key === 'p' || e.key === 'P') { togglePolice(); }
       else if (e.key === 'l' || e.key === 'L') { toggleFlash(); }
     });
-    window.addEventListener('keyup', (e) => {
-      if (keyMap[e.key]) stopCar();
-    });
+    window.addEventListener('keyup', (e) => { if (keyMap[e.key]) stopCar(); });
     window.addEventListener('blur', stopCar);
+
+    connectStream();
   </script>
 </body>
 </html>
@@ -316,7 +740,6 @@ static esp_err_t stream_handler(httpd_req_t* req) {
         esp_camera_fb_return(fb);
         if (res != ESP_OK) break;
 
-        // Yield briefly so Wi-Fi & Port 80 command server stay ultra-responsive
         vTaskDelay(pdMS_TO_TICKS(15));
     }
     return res;
@@ -347,13 +770,13 @@ static bool initCamera() {
     config.grab_mode    = CAMERA_GRAB_LATEST;
 
     if (psramFound()) {
-        config.frame_size   = FRAMESIZE_QVGA; // 320x240: crisp & fast (~20 FPS over Wi-Fi)
-        config.jpeg_quality = 12;
+        config.frame_size   = FRAMESIZE_VGA; // 640x480 crisp live FPV feed for larger viewport
+        config.jpeg_quality = 14;
         config.fb_count     = 2;
         config.fb_location  = CAMERA_FB_IN_PSRAM;
     } else {
-        config.frame_size   = FRAMESIZE_QQVGA; // 160x120 fallback without PSRAM
-        config.jpeg_quality = 15;
+        config.frame_size   = FRAMESIZE_QVGA; // 320x240 fallback without PSRAM
+        config.jpeg_quality = 16;
         config.fb_count     = 1;
         config.fb_location  = CAMERA_FB_IN_DRAM;
     }
@@ -409,6 +832,5 @@ void setup() {
 }
 
 void loop() {
-    // Both HTTP servers run asynchronously on FreeRTOS tasks
     vTaskDelay(pdMS_TO_TICKS(1000));
 }
