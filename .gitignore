@@ -35,3 +35,7 @@ rr
 *.tmp
 .DS_Store
 Thumbs.db
+
+# Quartus compiled bitstreams / programmer temp files (regenerate by compiling)
+quartus/output_files/
+*.jditmp
