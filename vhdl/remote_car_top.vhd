@@ -24,11 +24,11 @@ use work.car_pkg.all;
 --   GPIO(1)  -> L298N IN2 (OUT)
 --   GPIO(2)  -> L298N IN3 (OUT)
 --   GPIO(3)  -> L298N IN4 (OUT)
---   GPIO(4)  <- IR Front 1 (IN, active-LOW)
---   GPIO(5)  <- IR Back    (IN, active-LOW)
---   GPIO(6)  <- IR Left    (IN, active-LOW)
---   GPIO(7)  <- IR Right   (IN, active-LOW)
---   GPIO(8)  <- IR Front 2 (IN, active-LOW, weak pull-up enabled)
+--   GPIO(4)  <- IR Back 1  (IN, active-LOW, flipped from Front 1)
+--   GPIO(5)  <- IR Front   (IN, active-LOW, flipped from Back)
+--   GPIO(6)  <- IR Right   (IN, active-LOW, flipped from Left)
+--   GPIO(7)  <- IR Left    (IN, active-LOW, flipped from Right)
+--   GPIO(8)  <- IR Back 2  (IN, active-LOW, spare, weak pull-up enabled)
 --   GPIO(10) -> Red Police LED via 220 ohm (OUT)
 --   GPIO(11) -> Blue Police LED via 220 ohm (OUT)
 --   GPIO(12) -> Yellow Obstacle Warning LED via 220 ohm (OUT)
@@ -85,8 +85,8 @@ architecture structural of remote_car_top is
     signal conflict_flag     : std_logic;
 
     -- Active-HIGH obstacle signals
-    signal obs_front1        : std_logic;
-    signal obs_front2        : std_logic;
+    signal obs_back1         : std_logic;
+    signal obs_back2         : std_logic;
     signal obs_front         : std_logic;
     signal obs_back          : std_logic;
     signal obs_left          : std_logic;
@@ -146,12 +146,13 @@ begin
     passive_buz_mode <= sw_sync(6);
 
     -- Convert active-LOW IR sensor readings to active-HIGH obstacle flags
-    obs_front1 <= not ir_n_sync(0); -- GPIO_4
-    obs_back   <= not ir_n_sync(1); -- GPIO_5
-    obs_left   <= not ir_n_sync(2); -- GPIO_6
-    obs_right  <= not ir_n_sync(3); -- GPIO_7
-    obs_front2 <= not ir_n_sync(4); -- GPIO_8 (spare front sensor)
-    obs_front  <= obs_front1 or obs_front2;
+    -- Flipped orientation per hardware test: Front <-> Back, Left <-> Right
+    obs_back1  <= not ir_n_sync(0); -- GPIO_4 (physical Back 1)
+    obs_front  <= not ir_n_sync(1); -- GPIO_5 (physical Front)
+    obs_right  <= not ir_n_sync(2); -- GPIO_6 (physical Right)
+    obs_left   <= not ir_n_sync(3); -- GPIO_7 (physical Left)
+    obs_back2  <= not ir_n_sync(4); -- GPIO_8 (physical Back 2 spare)
+    obs_back   <= obs_back1 or obs_back2;
 
     -- 2. Command Decoder (Switches or ESP32-CAM)
     u_cmd_dec : entity work.command_decoder
@@ -238,10 +239,10 @@ begin
     LEDR(7) <= obs_blocked;
     LEDR(6) <= remote_sel;
     LEDR(5) <= conflict_flag;
-    LEDR(4) <= obs_front2;
+    LEDR(4) <= obs_back2;
     LEDR(3) <= obs_right;
     LEDR(2) <= obs_left;
-    LEDR(1) <= obs_back;
-    LEDR(0) <= obs_front1;
+    LEDR(1) <= obs_back1;
+    LEDR(0) <= obs_front;
 
 end architecture structural;

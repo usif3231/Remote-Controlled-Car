@@ -53,7 +53,7 @@ Complete VHDL design, ModelSim testbench, Quartus Prime Lite project (with verif
 - `LEDR[7]` = Movement blocked by obstacle
 - `LEDR[6]` = ESP32-CAM remote mode selected
 - `LEDR[5]` = Switch command conflict detected
-- `LEDR[4:0]` = Live IR obstacle sensors (`Front2`, `Right`, `Left`, `Back`, `Front1`)
+- `LEDR[4:0]` = Live IR obstacle sensors (`Back2`, `Right`, `Left`, `Back1`, `Front`)
 
 ---
 
@@ -65,11 +65,11 @@ Complete VHDL design, ModelSim testbench, Quartus Prime Lite project (with verif
 | L298N `IN2` | `GPIO_1` | `PIN_W10` | OUT | `MOTOR_IN[1]` |
 | L298N `IN3` | `GPIO_2` | `PIN_V9` | OUT | `MOTOR_IN[2]` |
 | L298N `IN4` | `GPIO_3` | `PIN_W9` | OUT | `MOTOR_IN[3]` |
-| IR Front 1 | `GPIO_4` | `PIN_V8` | IN | Active-LOW, internal weak pull-up ON |
-| IR Back | `GPIO_5` | `PIN_W8` | IN | Active-LOW, internal weak pull-up ON |
-| IR Left | `GPIO_6` | `PIN_V7` | IN | Active-LOW, internal weak pull-up ON |
-| IR Right | `GPIO_7` | `PIN_W7` | IN | Active-LOW, internal weak pull-up ON |
-| IR Front 2 (spare) | `GPIO_8` | `PIN_W6` | IN | Active-LOW, internal weak pull-up ON |
+| IR Back 1 *(flipped)* | `GPIO_4` | `PIN_V8` | IN | Active-LOW, internal weak pull-up ON |
+| IR Front *(flipped)* | `GPIO_5` | `PIN_W8` | IN | Active-LOW, internal weak pull-up ON |
+| IR Right *(flipped)* | `GPIO_6` | `PIN_V7` | IN | Active-LOW, internal weak pull-up ON |
+| IR Left *(flipped)* | `GPIO_7` | `PIN_W7` | IN | Active-LOW, internal weak pull-up ON |
+| IR Back 2 (spare) *(flipped)* | `GPIO_8` | `PIN_W6` | IN | Active-LOW, internal weak pull-up ON |
 | Red Police LED | `GPIO_10` | `PIN_W5` | OUT | Via 220 ohm -> GND |
 | Blue Police LED | `GPIO_11` | `PIN_AA15` | OUT | Via 220 ohm (or 2×220 ohm parallel = 110 ohm) -> GND |
 | Yellow Obstacle LED | `GPIO_12` | `PIN_AA14` | OUT | Via 220 ohm -> GND |

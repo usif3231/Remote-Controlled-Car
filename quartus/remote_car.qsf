@@ -179,6 +179,9 @@ set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to LED_RED_OUT
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to LED_BLUE_OUT
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to LED_YEL_OUT
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to BUZZER_OUT
+set_instance_assignment -name CURRENT_STRENGTH_NEW "MAXIMUM CURRENT" -to LED_RED_OUT
+set_instance_assignment -name CURRENT_STRENGTH_NEW "MAXIMUM CURRENT" -to LED_BLUE_OUT
+set_instance_assignment -name CURRENT_STRENGTH_NEW "MAXIMUM CURRENT" -to LED_YEL_OUT
 set_instance_assignment -name CURRENT_STRENGTH_NEW "MAXIMUM CURRENT" -to BUZZER_OUT
 
 # Optional ESP32-CAM 3-Bit Remote: GPIO_14..GPIO_16 (IO12, IO13, IO14)
