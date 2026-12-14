@@ -1,0 +1,37 @@
+# Quartus Prime generated temporary build folders
+quartus/db/
+quartus/incremental_db/
+quartus/greybox_tmp/
+quartus/simulation/
+quartus/*.rpt
+quartus/*.summary
+quartus/*.smsg
+quartus/*.done
+quartus/*.jdi
+quartus/*.pin
+quartus/*.qws
+quartus/*.bak
+quartus/output_files/*.rpt
+quartus/output_files/*.summary
+quartus/output_files/*.smsg
+quartus/output_files/*.done
+quartus/output_files/*.jdi
+quartus/output_files/*.pin
+quartus/output_files/*.sld
+
+# ModelSim generated simulation artifacts
+sim/work/
+sim/modelsim.ini
+sim/transcript
+sim/vsim.wlf
+sim/*.wlf
+
+# PlatformIO / ESP32 build cache
+esp32/.pio/
+esp32/.vscode/
+
+# Misc temporary files
+rr
+*.tmp
+.DS_Store
+Thumbs.db
