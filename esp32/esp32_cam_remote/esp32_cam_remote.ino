@@ -1,32 +1,36 @@
 /*
- * CSEN 605 Controlled Remote Car - ESP32-CAM Live FPV + Wi-Fi Remote Controller
- * Board: AI Thinker ESP32-CAM (RHYX-M21-45 OV2640)
+ * CSEN 605 Controlled Remote Car - True-Color Dual-Core MJPEG FPV Controller
+ * Board: AI Thinker ESP32-CAM (RHYX-M21-45 / GC2145)
  *
  * Wiring (ESP32-CAM -> DE10-Lite FPGA, matches blueprint new.pdf):
  *   IO12 -> GPIO_14 (JP1 Pin 17 / PIN_W12)  : Command bit 0 (LSB)
  *   IO13 -> GPIO_15 (JP1 Pin 18 / PIN_AB13) : Command bit 1
  *   IO14 -> GPIO_16 (JP1 Pin 19 / PIN_AB12) : Command bit 2 (MSB)
  *   GND  -> Common GND rail (joined with FPGA Pin 12 & L298N GND)
- *   5V   -> DE10-Lite JP1 Pin 11 (5V from USB power bank) -- RECOMMENDED!
+ *   5V   -> DE10-Lite JP1 Pin 11 (5V from USB power bank) -- DO NOT use L298N 5V!
  *
- * Single Website URL: http://192.168.4.1 (Wi-Fi: "DSD_Remote_Car" / "12345678")
- *   - Port 80: Responsive FPV Cockpit UI + /cmd, /police, /flash
- *   - Port 81: Dedicated background MJPEG /stream (VGA 640x480 w/ PSRAM)
+ * Single Website URL: http://192.168.4.1 (Wi-Fi: "DSD_Remote_Car2" / "12345678")
+ *   - Port 80 (Core 0): Responsive FPV Cockpit UI + /cmd, /police, /flash, /qual
+ *   - Port 81 (Core 1): True-color MJPEG /stream (QVGA 320x240)
  */
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
+#include <lwip/sockets.h>
 #include "esp_camera.h"
+#include "img_converters.h"
 #include "esp_http_server.h"
+#include "esp_heap_caps.h"
 #include "soc/gpio_struct.h"
 
-// ---------------- FPGA Control Pins (matches blueprint new.pdf) ----------------
+// ---------------- FPGA Control Pins ----------------
 static const int PIN_CMD0      = 12; // -> FPGA GPIO_14 (JP1 Pin 17)
 static const int PIN_CMD1      = 13; // -> FPGA GPIO_15 (JP1 Pin 18)
 static const int PIN_CMD2      = 14; // -> FPGA GPIO_16 (JP1 Pin 19)
-static const int PIN_FLASH_LED = 4;  // Onboard ESP32-CAM white LED (headlight)
+static const int PIN_FLASH_LED = 4;  // Onboard ESP32-CAM white LED
 
-// ---------------- AI Thinker ESP32-CAM OV2640 Camera Pins ----------------
+// ---------------- AI Thinker ESP32-CAM Camera Pins ----------------
 #define PWDN_GPIO_NUM     32
 #define RESET_GPIO_NUM    -1
 #define XCLK_GPIO_NUM      0
@@ -45,15 +49,29 @@ static const int PIN_FLASH_LED = 4;  // Onboard ESP32-CAM white LED (headlight)
 #define PCLK_GPIO_NUM     22
 
 // ---------------- Wi-Fi Access Point ----------------
-static const char* AP_SSID = "DSD_Remote_Car";
+static const char* AP_SSID = "DSD_Remote_Car2";
 static const char* AP_PASS = "12345678";
 
 static httpd_handle_t cmd_httpd    = NULL;
 static httpd_handle_t stream_httpd = NULL;
-static bool           camera_ok    = false;
+static volatile bool  camera_ok    = false;
 static bool           flash_on     = false;
+static volatile int   jpg_quality  = 24; // Software JPEG quality (24 = ~3 KB/frame, 42 = ~6 KB/frame)
 
-// Atomic 3-bit output write to IO12/13/14 (zero multi-pin skew!)
+// ---------------- Lock-Free 3-Slot Internal DRAM JPEG Pipeline ----------------
+static const size_t          MAX_JPG_BYTES  = 24576; // 24 KB per slot
+static uint8_t*              slotBuf[3]     = { NULL, NULL, NULL };
+static size_t                slotLen[3]     = { 0, 0, 0 };
+static int                   writeIdx       = 0;
+static int                   readyIdx       = 1;
+static int                   readIdx        = 2;
+static bool                  hasNewFrame    = false;
+static volatile TaskHandle_t streamTask     = NULL;
+static volatile uint32_t     camFrames      = 0;
+static volatile uint32_t     ctrlBoostUntil = 0;
+static portMUX_TYPE          bufMux         = portMUX_INITIALIZER_UNLOCKED;
+
+// Atomic 3-bit output write to IO12/13/14 (zero multi-pin skew)
 static void sendCode(uint8_t code) {
     uint8_t c = code & 0x07;
     uint32_t setMask = 0;
@@ -65,7 +83,7 @@ static void sendCode(uint8_t code) {
     GPIO.out_w1ts = setMask;
 }
 
-// ---------------- Tactical FPV Cockpit Web UI (100% Offline, Accessible, Zero-Scroll) ----------------
+// ---------------- Tactical FPV Cockpit Web UI ----------------
 static const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html lang="en">
@@ -78,13 +96,11 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       --bg: #080c14;
       --surface: #111827;
       --surface-2: #1e293b;
-      --surface-active: #2563eb;
       --border: #2b384e;
       --text: #f8fafc;
       --text-muted: #94a3b8;
       --accent: #38bdf8;
       --primary: #2563eb;
-      --primary-hover: #3b82f6;
       --danger: #dc2626;
       --danger-hover: #ef4444;
       --warning: #f59e0b;
@@ -130,7 +146,6 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       gap: var(--space-sm);
     }
 
-    /* Large Live Camera Viewport with Floating Glass HUD */
     .viewport {
       position: relative;
       flex: 1 1 auto;
@@ -160,7 +175,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
     #stream {
       width: 100%;
       height: 100%;
-      object-fit: cover;
+      object-fit: contain;
       display: block;
     }
 
@@ -192,7 +207,6 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       cursor: pointer;
     }
 
-    /* HUD Overlays inside Camera so video keeps maximum vertical space */
     .hud-top {
       position: absolute;
       top: 10px;
@@ -230,6 +244,15 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       white-space: nowrap;
     }
 
+    .pill-btn {
+      cursor: pointer;
+      font-family: var(--font-mono);
+      color: var(--accent);
+      transition: background 120ms ease, transform 90ms ease;
+    }
+
+    .pill-btn:active { transform: scale(0.95); }
+
     .dot {
       width: 9px;
       height: 9px;
@@ -256,8 +279,8 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
     }
 
     .icon-btn {
-      width: 44px;
-      height: 44px;
+      width: 40px;
+      height: 40px;
       border-radius: 12px;
       border: 1px solid rgba(255, 255, 255, 0.14);
       background: var(--hud-bg);
@@ -268,12 +291,10 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       align-items: center;
       justify-content: center;
       cursor: pointer;
-      transition: background 120ms ease, transform 90ms ease;
     }
 
     .icon-btn:active { transform: scale(0.94); }
 
-    /* Control Deck */
     .deck {
       flex: 0 0 auto;
       background: var(--surface);
@@ -305,7 +326,6 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       font-family: var(--font-sans);
       font-size: 14px;
       font-weight: 700;
-      letter-spacing: 0.03em;
       display: inline-flex;
       flex-direction: column;
       align-items: center;
@@ -315,7 +335,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       user-select: none;
       -webkit-user-select: none;
       touch-action: none;
-      transition: background 100ms ease, border-color 100ms ease, transform 80ms ease, box-shadow 120ms ease;
+      transition: background 100ms ease, border-color 100ms ease, transform 80ms ease;
     }
 
     .ctrl-btn svg {
@@ -343,7 +363,6 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       background: var(--primary);
       border-color: var(--accent);
       transform: scale(0.95);
-      box-shadow: 0 0 16px rgba(56, 189, 248, 0.35);
     }
 
     .ctrl-btn:active .lbl,
@@ -358,15 +377,10 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
     .btn-stop .lbl { color: #fee2e2; }
     .btn-stop:hover { background: var(--danger-hover); }
     .btn-stop:active,
-    .btn-stop.is-pressed {
-      background: #991b1b;
-      border-color: #fca5a5;
-      box-shadow: 0 0 16px rgba(239, 68, 68, 0.5);
-    }
+    .btn-stop.is-pressed { background: #991b1b; border-color: #fca5a5; }
 
     .empty { visibility: hidden; pointer-events: none; }
 
-    /* Mode Action Row */
     .actions {
       display: grid;
       grid-template-columns: 2fr 1fr;
@@ -385,7 +399,6 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       font-family: var(--font-sans);
       font-size: 14px;
       font-weight: 700;
-      letter-spacing: 0.03em;
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -394,7 +407,6 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       user-select: none;
       -webkit-user-select: none;
       touch-action: manipulation;
-      transition: background 150ms ease, border-color 150ms ease, transform 90ms ease, box-shadow 150ms ease;
     }
 
     .action-btn svg {
@@ -418,14 +430,12 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
     .btn-police.is-active {
       background: linear-gradient(90deg, var(--danger), var(--primary));
       border-color: var(--text);
-      box-shadow: 0 0 18px rgba(59, 130, 246, 0.45);
     }
 
     .btn-light.is-active {
       background: var(--warning);
       border-color: #fde68a;
       color: #080c14;
-      box-shadow: 0 0 16px rgba(245, 158, 11, 0.45);
     }
 
     .hint {
@@ -435,44 +445,14 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       text-align: center;
     }
 
-    button:focus-visible {
-      outline: 2px solid var(--accent);
-      outline-offset: 2px;
-    }
-
-    /* Landscape Phone & Desktop Split-Cockpit: Huge Camera on Left, Controls on Right */
     @media (min-width: 720px), (orientation: landscape) and (max-height: 540px) {
-      .app {
-        flex-direction: row;
-        align-items: stretch;
-        gap: var(--space-md);
-      }
-      .viewport {
-        flex: 1 1 65%;
-        height: 100%;
-      }
-      .deck {
-        flex: 0 0 320px;
-        justify-content: center;
-        padding: 16px;
-      }
-      .dpad {
-        grid-template-columns: repeat(3, 86px);
-        grid-template-rows: repeat(3, 64px);
-      }
+      .app { flex-direction: row; align-items: stretch; gap: var(--space-md); }
+      .viewport { flex: 1 1 65%; height: 100%; }
+      .deck { flex: 0 0 320px; justify-content: center; padding: 16px; }
+      .dpad { grid-template-columns: repeat(3, 86px); grid-template-rows: repeat(3, 64px); }
     }
 
-    @media (min-width: 900px) {
-      .hint { display: block; }
-    }
-
-    @media (prefers-reduced-motion: reduce) {
-      *, *::before, *::after {
-        animation-duration: 0.01ms !important;
-        animation-iteration-count: 1 !important;
-        transition-duration: 0.01ms !important;
-      }
-    }
+    @media (min-width: 900px) { .hint { display: block; } }
   </style>
 </head>
 <body>
@@ -481,11 +461,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       <img id="stream" alt="Live camera feed from remote vehicle">
 
       <div class="cam-fallback" id="camFallback">
-        <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-          <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
-          <circle cx="12" cy="13" r="4"/>
-        </svg>
-        <div>Camera stream reconnecting...</div>
+        <div>Camera stream disconnected</div>
         <button type="button" class="retry-btn" onclick="connectStream()">Reconnect Video</button>
       </div>
 
@@ -498,6 +474,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
           <span class="pill cmd-pill" id="status" role="status" aria-live="polite">STOP</span>
         </div>
         <div class="hud-group">
+          <button type="button" class="pill pill-btn" id="btnQual" onclick="toggleQual()" title="Toggle image quality">320p FAST</button>
           <button type="button" class="icon-btn" id="btnFs" onclick="toggleFullscreen()" aria-label="Toggle fullscreen camera">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/>
@@ -574,12 +551,14 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
     const liveText    = document.getElementById('liveText');
     const statusEl    = document.getElementById('status');
     const viewportEl  = document.getElementById('viewport');
+    const btnQual     = document.getElementById('btnQual');
     const btnPolice   = document.getElementById('btnPolice');
     const btnLight    = document.getElementById('btnLight');
 
-    let lastCode  = 0;
-    let policeOn  = false;
-    let lightOn   = false;
+    let hqMode   = false;
+    let lastCode = 0;
+    let policeOn = false;
+    let lightOn  = false;
 
     function connectStream() {
       camFallback.classList.remove('visible');
@@ -600,6 +579,16 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       liveText.textContent = 'LIVE';
     });
 
+    function sendCtrl(path) {
+      fetch(path, { cache: 'no-store' }).catch(() => {});
+    }
+
+    function toggleQual() {
+      hqMode = !hqMode;
+      btnQual.textContent = hqMode ? '320p HQ' : '320p FAST';
+      sendCtrl('/qual?h=' + (hqMode ? 1 : 0));
+    }
+
     function setPressed(code) {
       for (let i = 0; i <= 4; i++) {
         const b = document.getElementById('btn' + i);
@@ -612,14 +601,14 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       lastCode = code;
       statusEl.textContent = label;
       setPressed(code);
-      fetch('/cmd?c=' + code).catch(() => {});
+      sendCtrl('/cmd?c=' + code);
     }
 
     function stopCar() {
       lastCode = 0;
       statusEl.textContent = 'STOP';
       setPressed(0);
-      fetch('/cmd?c=0').catch(() => {});
+      sendCtrl('/cmd?c=0');
     }
 
     function togglePolice() {
@@ -629,14 +618,14 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       viewportEl.classList.toggle('police-on', policeOn);
       lastCode = -1;
       statusEl.textContent = policeOn ? 'POLICE ON' : 'STOP';
-      fetch('/police').catch(() => {});
+      sendCtrl('/police');
     }
 
     function toggleFlash() {
       lightOn = !lightOn;
       btnLight.classList.toggle('is-active', lightOn);
       btnLight.setAttribute('aria-pressed', String(lightOn));
-      fetch('/flash').catch(() => {});
+      sendCtrl('/flash');
     }
 
     function toggleFullscreen() {
@@ -670,83 +659,8 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
 </html>
 )rawliteral";
 
-// ---------------- Port 80 Handlers (Control UI & Commands) ----------------
-static esp_err_t index_handler(httpd_req_t* req) {
-    httpd_resp_set_type(req, "text/html");
-    return httpd_resp_send(req, INDEX_HTML, strlen(INDEX_HTML));
-}
-
-static esp_err_t cmd_handler(httpd_req_t* req) {
-    char query[32];
-    char val[8];
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
-        httpd_query_key_value(query, "c", val, sizeof(val)) == ESP_OK) {
-        int c = atoi(val);
-        if (c >= 0 && c <= 4) {
-            sendCode((uint8_t)c);
-        } else {
-            sendCode(0);
-        }
-    }
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    return httpd_resp_send(req, "OK", 2);
-}
-
-static esp_err_t police_handler(httpd_req_t* req) {
-    // 150 ms pulse of "101" passes FPGA's 1 ms glitch filter and toggles Police Mode cleanly
-    sendCode(5);
-    vTaskDelay(pdMS_TO_TICKS(150));
-    sendCode(0);
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    return httpd_resp_send(req, "POLICE_TOGGLED", 14);
-}
-
-static esp_err_t flash_handler(httpd_req_t* req) {
-    flash_on = !flash_on;
-    digitalWrite(PIN_FLASH_LED, flash_on ? HIGH : LOW);
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    return httpd_resp_send(req, flash_on ? "ON" : "OFF", flash_on ? 2 : 3);
-}
-
-// ---------------- Port 81 Handler (Dedicated MJPEG Live Video Stream) ----------------
-#define PART_BOUNDARY "123456789000000000000987654321"
-static const char* STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
-static const char* STREAM_BOUNDARY     = "\r\n--" PART_BOUNDARY "\r\n";
-static const char* STREAM_PART         = "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
-
-static esp_err_t stream_handler(httpd_req_t* req) {
-    if (!camera_ok) {
-        httpd_resp_send_500(req);
-        return ESP_FAIL;
-    }
-
-    esp_err_t res = httpd_resp_set_type(req, STREAM_CONTENT_TYPE);
-    if (res != ESP_OK) return res;
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-
-    char part_buf[64];
-    while (true) {
-        camera_fb_t* fb = esp_camera_fb_get();
-        if (!fb) {
-            vTaskDelay(pdMS_TO_TICKS(20));
-            continue;
-        }
-
-        size_t hlen = snprintf(part_buf, sizeof(part_buf), STREAM_PART, fb->len);
-        res = httpd_resp_send_chunk(req, STREAM_BOUNDARY, strlen(STREAM_BOUNDARY));
-        if (res == ESP_OK) res = httpd_resp_send_chunk(req, part_buf, hlen);
-        if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char*)fb->buf, fb->len);
-
-        esp_camera_fb_return(fb);
-        if (res != ESP_OK) break;
-
-        vTaskDelay(pdMS_TO_TICKS(15));
-    }
-    return res;
-}
-
-static bool initCamera() {
-    camera_config_t config;
+static bool initCameraOnCore1() {
+    camera_config_t config = {};
     config.ledc_channel = LEDC_CHANNEL_0;
     config.ledc_timer   = LEDC_TIMER_0;
     config.pin_d0       = Y2_GPIO_NUM;
@@ -765,47 +679,275 @@ static bool initCamera() {
     config.pin_sccb_scl = SIOC_GPIO_NUM;
     config.pin_pwdn     = PWDN_GPIO_NUM;
     config.pin_reset    = RESET_GPIO_NUM;
-    config.xclk_freq_hz = 20000000;
-    config.pixel_format = PIXFORMAT_JPEG;
-    config.grab_mode    = CAMERA_GRAB_LATEST;
+    config.xclk_freq_hz = 10000000; // 10 MHz eliminates EV-VSYNC-OVF DMA interrupts
 
-    if (psramFound()) {
-        config.frame_size   = FRAMESIZE_VGA; // 640x480 crisp live FPV feed for larger viewport
-        config.jpeg_quality = 14;
-        config.fb_count     = 2;
-        config.fb_location  = CAMERA_FB_IN_PSRAM;
-    } else {
-        config.frame_size   = FRAMESIZE_QVGA; // 320x240 fallback without PSRAM
-        config.jpeg_quality = 16;
-        config.fb_count     = 1;
-        config.fb_location  = CAMERA_FB_IN_DRAM;
+    // Fixed 320x240 RGB565 DMA geometry (never resize dynamically to prevent cam_hal FB-SIZE lockups)
+    config.pixel_format = PIXFORMAT_RGB565;
+    config.frame_size   = FRAMESIZE_QVGA;
+    config.jpeg_quality = 14;
+    config.fb_count     = 2;
+    config.grab_mode    = CAMERA_GRAB_LATEST;
+    config.fb_location  = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
+
+    esp_err_t err = esp_camera_init(&config);
+    if (err != ESP_OK) {
+        Serial.printf("Camera init failed: 0x%x\n", err);
+        return false;
     }
 
-    return (esp_camera_init(&config) == ESP_OK);
+    sensor_t* s = esp_camera_sensor_get();
+    if (s) {
+        if (s->set_whitebal)      s->set_whitebal(s, 1);
+        if (s->set_awb_gain)      s->set_awb_gain(s, 1);
+        if (s->set_gain_ctrl)     s->set_gain_ctrl(s, 1);
+        if (s->set_gainceiling)   s->set_gainceiling(s, GAINCEILING_8X);
+        if (s->set_exposure_ctrl) s->set_exposure_ctrl(s, 1);
+        if (s->set_aec2)          s->set_aec2(s, 0);
+        Serial.printf("Camera OK on Core %d (PID: 0x%x, PSRAM: %s, Free SRAM: %u B)\n",
+                      xPortGetCoreID(), s->id.PID, psramFound() ? "YES" : "NO",
+                      (unsigned)ESP.getFreeHeap());
+    }
+    return true;
+}
+
+// ---------------- Core 1 Producer: Continuous Capture & True-Color JPEG Encode ----------------
+static void cameraCaptureTask(void* arg) {
+    camera_ok = initCameraOnCore1();
+
+    while (true) {
+        if (!camera_ok || !slotBuf[0] || streamTask == NULL) {
+            vTaskDelay(pdMS_TO_TICKS(30));
+            continue;
+        }
+
+        camera_fb_t* fb = esp_camera_fb_get();
+        if (!fb) {
+            vTaskDelay(1);
+            continue;
+        }
+
+        uint8_t* jpg_buf = NULL;
+        size_t   jpg_len = 0;
+
+        if (frame2jpg(fb, jpg_quality, &jpg_buf, &jpg_len) &&
+            jpg_buf && jpg_len > 0 && jpg_len <= MAX_JPG_BYTES) {
+            memcpy(slotBuf[writeIdx], jpg_buf, jpg_len);
+            slotLen[writeIdx] = jpg_len;
+
+            free(jpg_buf);
+            esp_camera_fb_return(fb);
+
+            TaskHandle_t consumer = NULL;
+            portENTER_CRITICAL(&bufMux);
+            int tmp     = writeIdx;
+            writeIdx    = readyIdx;
+            readyIdx    = tmp;
+            hasNewFrame = true;
+            camFrames++;
+            consumer    = (TaskHandle_t)streamTask;
+            portEXIT_CRITICAL(&bufMux);
+
+            if (consumer) xTaskNotifyGive(consumer);
+        } else {
+            if (jpg_buf) free(jpg_buf);
+            esp_camera_fb_return(fb);
+        }
+    }
+}
+
+// ---------------- Port 80 Handlers (UI + High-Priority Controls) ----------------
+static esp_err_t index_handler(httpd_req_t* req) {
+    Serial.println("Client connected to /");
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, INDEX_HTML, strlen(INDEX_HTML));
+}
+
+static esp_err_t cmd_handler(httpd_req_t* req) {
+    ctrlBoostUntil = millis() + 60;
+    char query[32];
+    char val[8];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "c", val, sizeof(val)) == ESP_OK) {
+        int c = atoi(val);
+        sendCode((c >= 0 && c <= 4) ? (uint8_t)c : 0);
+    }
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    return httpd_resp_send(req, "OK", 2);
+}
+
+static esp_err_t police_handler(httpd_req_t* req) {
+    ctrlBoostUntil = millis() + 180;
+    sendCode(5);
+    vTaskDelay(pdMS_TO_TICKS(150));
+    sendCode(0);
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    return httpd_resp_send(req, "POLICE_TOGGLED", 14);
+}
+
+static esp_err_t flash_handler(httpd_req_t* req) {
+    ctrlBoostUntil = millis() + 60;
+    flash_on = !flash_on;
+    digitalWrite(PIN_FLASH_LED, flash_on ? HIGH : LOW);
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    return httpd_resp_send(req, flash_on ? "ON" : "OFF", flash_on ? 2 : 3);
+}
+
+static esp_err_t qual_handler(httpd_req_t* req) {
+    ctrlBoostUntil = millis() + 60;
+    char query[32], val[8];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "h", val, sizeof(val)) == ESP_OK) {
+        jpg_quality = (atoi(val) != 0) ? 42 : 24;
+    }
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    return httpd_resp_send(req, "OK", 2);
+}
+
+// ---------------- Port 81 Handler (True-Color MJPEG Stream) ----------------
+#define PART_BOUNDARY "123456789000000000000987654321"
+static const char* STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
+static const char* STREAM_BOUNDARY     = "\r\n--" PART_BOUNDARY "\r\n";
+static const char* STREAM_PART         = "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
+
+static esp_err_t stream_handler(httpd_req_t* req) {
+    if (!camera_ok || !slotBuf[0]) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+
+    int fd = httpd_req_to_sockfd(req);
+    if (fd >= 0) {
+        int one = 1;
+        int sndbuf = 16384;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    }
+
+    esp_err_t res = httpd_resp_set_type(req, STREAM_CONTENT_TYPE);
+    if (res != ESP_OK) return res;
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    ulTaskNotifyTake(pdTRUE, 0);
+    portENTER_CRITICAL(&bufMux);
+    hasNewFrame = false;
+    camFrames   = 0;
+    streamTask  = xTaskGetCurrentTaskHandle();
+    portEXIT_CRITICAL(&bufMux);
+
+    char     part_buf[64];
+    uint32_t txFrames  = 0;
+    uint32_t sendMsSum = 0;
+    size_t   bytesSum  = 0;
+    uint32_t lastLog   = millis();
+
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(150));
+
+        if ((int32_t)(ctrlBoostUntil - millis()) > 0) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+
+        uint8_t* framePtr = NULL;
+        size_t   frameLen = 0;
+
+        portENTER_CRITICAL(&bufMux);
+        if (hasNewFrame) {
+            int tmp     = readIdx;
+            readIdx     = readyIdx;
+            readyIdx    = tmp;
+            hasNewFrame = false;
+            framePtr    = slotBuf[readIdx];
+            frameLen    = slotLen[readIdx];
+        }
+        portEXIT_CRITICAL(&bufMux);
+
+        if (!framePtr || frameLen == 0) continue;
+
+        uint32_t t0 = millis();
+        size_t hlen = snprintf(part_buf, sizeof(part_buf), STREAM_PART, (unsigned)frameLen);
+        res = httpd_resp_send_chunk(req, STREAM_BOUNDARY, strlen(STREAM_BOUNDARY));
+        if (res == ESP_OK) res = httpd_resp_send_chunk(req, part_buf, hlen);
+        if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char*)framePtr, frameLen);
+        uint32_t dt = millis() - t0;
+
+        if (res != ESP_OK) break;
+
+        txFrames++;
+        sendMsSum += dt;
+        bytesSum  += frameLen;
+        vTaskDelay(pdMS_TO_TICKS(2));
+
+        uint32_t now = millis();
+        if (now - lastLog >= 1000) {
+            portENTER_CRITICAL(&bufMux);
+            uint32_t cFps = camFrames;
+            camFrames = 0;
+            portEXIT_CRITICAL(&bufMux);
+
+            uint32_t avgSend = txFrames ? (sendMsSum / txFrames) : 0;
+            uint32_t avgKB   = txFrames ? (bytesSum / txFrames / 1024) : 0;
+            Serial.printf("CAM: %u fps | TX: %u fps | avg_send: %u ms | jpg: ~%u KB (Q=%d)\n",
+                          (unsigned)cFps, (unsigned)txFrames, (unsigned)avgSend,
+                          (unsigned)avgKB, (int)jpg_quality);
+            txFrames  = 0;
+            sendMsSum = 0;
+            bytesSum  = 0;
+            lastLog   = now;
+        }
+    }
+
+    portENTER_CRITICAL(&bufMux);
+    streamTask = NULL;
+    portEXIT_CRITICAL(&bufMux);
+
+    return res;
+}
+
+static bool initBuffers() {
+    for (int i = 0; i < 3; i++) {
+        slotBuf[i] = (uint8_t*)heap_caps_malloc(MAX_JPG_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!slotBuf[i]) slotBuf[i] = (uint8_t*)malloc(MAX_JPG_BYTES);
+        if (!slotBuf[i]) {
+            Serial.println("Failed to allocate JPEG triple buffer!");
+            return false;
+        }
+    }
+    return true;
 }
 
 static void startServers() {
-    // Server 1: Port 80 for Web UI + Instant Drive Commands
-    httpd_config_t cmd_cfg = HTTPD_DEFAULT_CONFIG();
-    cmd_cfg.server_port    = 80;
-    cmd_cfg.ctrl_port      = 32768;
+    // Port 80: Cockpit UI + High-Priority Drive Commands on Core 0
+    httpd_config_t cmd_cfg   = HTTPD_DEFAULT_CONFIG();
+    cmd_cfg.server_port      = 80;
+    cmd_cfg.ctrl_port        = 32768;
+    cmd_cfg.core_id          = 0;
+    cmd_cfg.task_priority    = 6;
+    cmd_cfg.lru_purge_enable = true;
 
     httpd_uri_t uri_index  = { .uri = "/",       .method = HTTP_GET, .handler = index_handler,  .user_ctx = NULL };
     httpd_uri_t uri_cmd    = { .uri = "/cmd",    .method = HTTP_GET, .handler = cmd_handler,    .user_ctx = NULL };
     httpd_uri_t uri_police = { .uri = "/police", .method = HTTP_GET, .handler = police_handler, .user_ctx = NULL };
     httpd_uri_t uri_flash  = { .uri = "/flash",  .method = HTTP_GET, .handler = flash_handler,  .user_ctx = NULL };
+    httpd_uri_t uri_qual   = { .uri = "/qual",   .method = HTTP_GET, .handler = qual_handler,   .user_ctx = NULL };
 
     if (httpd_start(&cmd_httpd, &cmd_cfg) == ESP_OK) {
         httpd_register_uri_handler(cmd_httpd, &uri_index);
         httpd_register_uri_handler(cmd_httpd, &uri_cmd);
         httpd_register_uri_handler(cmd_httpd, &uri_police);
         httpd_register_uri_handler(cmd_httpd, &uri_flash);
+        httpd_register_uri_handler(cmd_httpd, &uri_qual);
     }
 
-    // Server 2: Port 81 for Dedicated Live MJPEG Video Stream
-    httpd_config_t stream_cfg = HTTPD_DEFAULT_CONFIG();
-    stream_cfg.server_port    = 81;
-    stream_cfg.ctrl_port      = 32769;
+    // Port 81: Dedicated MJPEG Video Stream on Core 1
+    httpd_config_t stream_cfg    = HTTPD_DEFAULT_CONFIG();
+    stream_cfg.server_port       = 81;
+    stream_cfg.ctrl_port         = 32769;
+    stream_cfg.core_id           = 1;
+    stream_cfg.task_priority     = 5;
+    stream_cfg.send_wait_timeout = 2;
+    stream_cfg.lru_purge_enable  = true;
 
     httpd_uri_t uri_stream = { .uri = "/stream", .method = HTTP_GET, .handler = stream_handler, .user_ctx = NULL };
 
@@ -815,20 +957,33 @@ static void startServers() {
 }
 
 void setup() {
+    Serial.begin(115200);
+    delay(200);
+    Serial.println("\nBooting CSEN 605 ESP32-CAM (True-Color Dual-Core MJPEG)...");
+
     pinMode(PIN_CMD0, OUTPUT);
     pinMode(PIN_CMD1, OUTPUT);
     pinMode(PIN_CMD2, OUTPUT);
     pinMode(PIN_FLASH_LED, OUTPUT);
     digitalWrite(PIN_FLASH_LED, LOW);
-    sendCode(0); // Safe STOP default
+    sendCode(0);
 
-    camera_ok = initCamera();
+    initBuffers();
 
     WiFi.mode(WIFI_AP);
-    WiFi.softAP(AP_SSID, AP_PASS);
-    WiFi.setSleep(false); // Low-latency Wi-Fi for responsive steering & smooth video
+    WiFi.softAP(AP_SSID, AP_PASS, 6, 0, 4);
+    WiFi.setTxPower(WIFI_POWER_13dBm);
+    esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
+    WiFi.setSleep(false);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+
+    Serial.printf("Wi-Fi AP ready: %s -> http://%s (Free SRAM: %u B)\n",
+                  AP_SSID, WiFi.softAPIP().toString().c_str(), (unsigned)ESP.getFreeHeap());
 
     startServers();
+
+    // Start camera init + capture/JPEG task on Core 1
+    xTaskCreatePinnedToCore(cameraCaptureTask, "cam_cap", 6144, NULL, 4, NULL, 1);
 }
 
 void loop() {
